@@ -12,6 +12,7 @@ import importlib
 from pathlib import Path
 import struct
 import threading
+import time
 from typing import Any, Iterator
 from uuid import uuid4
 
@@ -383,7 +384,13 @@ class PcapyLiveSource(_PcapySource):
                 handle = pcapy.open_live(
                     interface, int(snaplen), bool(promiscuous), int(read_timeout_ms)
                 )
-            if bpf:
+            can_arm = callable(getattr(handle, "stats", None)) and callable(getattr(handle, "next", None))
+            # A newly activated socket can count frames before the requested
+            # BPF is installed. Reject them during the explicitly pre-session
+            # arming interval, before taking the counter origin.
+            if can_arm:
+                handle.setfilter("len = 0")
+            elif bpf:
                 handle.setfilter(bpf)
             setnonblock = getattr(handle, "setnonblock", None)
             if not callable(setnonblock):
@@ -413,6 +420,82 @@ class PcapyLiveSource(_PcapySource):
         self.bpf = bpf
         self._idle_wait_seconds = min(read_timeout_ms / 1000.0, 0.1)
         self._idle_stop = threading.Event()
+        self._session_baseline: CaptureStats | None = None
+        self._last_raw_stats: CaptureStats | None = None
+        self.arming_metadata: dict[str, object] = {
+            "armed": False,
+            "reason": "binding does not expose both next() and stats()",
+        }
+        if can_arm:
+            try:
+                self._arm_session(read_timeout_ms)
+            except Exception as exc:
+                self.close()
+                raise CaptureError(f"unable to arm live capture statistics: {exc}") from exc
+
+    def _arm_session(self, read_timeout_ms: int) -> None:
+        started_ns = time.time_ns()
+        # Let an existing TPACKET block retire while the reject-all filter is
+        # active. This is before READY and excludes no in-session packet.
+        deadline = time.monotonic() + read_timeout_ms / 1000.0 + 0.05
+        discarded = 0
+        last_empty = False
+        while time.monotonic() < deadline:
+            item = self._handle.next()
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise CaptureError("malformed pre-session capture record")
+            header, data = item
+            if header is None:
+                if data not in (None, b""):
+                    raise CaptureError("pre-session data without a header")
+                last_empty = True
+                self._idle_stop.wait(min(0.005, max(0.0, deadline - time.monotonic())))
+            else:
+                discarded += 1
+                last_empty = False
+        if not last_empty:
+            raise CaptureError("pre-session capture buffer did not quiesce")
+        baseline = super().stats()
+        if any(value is None for value in (baseline.received, baseline.dropped, baseline.interface_dropped)):
+            raise CaptureError("pre-session kernel capture counters unavailable")
+        self._session_baseline = baseline
+        self._last_raw_stats = baseline
+        # The baseline precedes the real filter, so eligible frames queued by
+        # that filter are never subtracted from the session's counters.
+        self._handle.setfilter(self.bpf or "len >= 0")
+        self.arming_metadata = {
+            "armed": True,
+            "pre_session_started_ns": started_ns,
+            "armed_at_ns": time.time_ns(),
+            "pre_session_buffer_records_discarded": discarded,
+            "counter_origin": "real filter activation after reject-all arming",
+        }
+
+    def stats(self) -> CaptureStats:
+        raw = super().stats()
+        self._last_raw_stats = raw
+        baseline = self._session_baseline
+        if baseline is None:
+            return raw
+        def relative(value: int | None, origin: int | None) -> int | None:
+            if value is None or origin is None or value < origin:
+                return None
+            return value - origin
+        return CaptureStats(
+            relative(raw.received, baseline.received),
+            relative(raw.dropped, baseline.dropped),
+            relative(raw.interface_dropped, baseline.interface_dropped),
+        )
+
+    def statistics_context(self) -> dict[str, object]:
+        def values(stats: CaptureStats | None) -> dict[str, int | None] | None:
+            if stats is None:
+                return None
+            return {"received": stats.received, "dropped": stats.dropped,
+                    "interface_dropped": stats.interface_dropped}
+        return {"arming": self.arming_metadata,
+                "pre_session_raw_counters": values(self._session_baseline),
+                "last_raw_counters": values(self._last_raw_stats)}
 
     def read_batch(self, max_packets: int | None = None) -> list[CapturedPacket]:
         batch = super().read_batch(max_packets)

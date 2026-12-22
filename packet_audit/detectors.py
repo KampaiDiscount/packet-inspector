@@ -81,6 +81,9 @@ _SENSITIVE_FIELDS = {
     "auth",
     "session",
     "sessionid",
+    "session_token",
+    "session-token",
+    "sessiontoken",
     "sid",
 }
 
@@ -100,6 +103,10 @@ _HTTP_NTLM_RE = re.compile(
     rb"(?im)^(Proxy-Authorization|Authorization|WWW-Authenticate|Proxy-Authenticate)\s*:\s*(?:NTLM|Negotiate)\s+([A-Za-z0-9+/=_-]{12,})[ \t]*\r?\n"
 )
 _COOKIE_RE = re.compile(rb"(?im)^(Cookie|Set-Cookie)\s*:\s*([^\r\n]{1,16384})\r?\n")
+_HTTP_NAMED_SECRET_HEADER_RE = re.compile(
+    rb"(?im)^(X-Api-Key|Api-Key|X-Auth-Token|X-Client-Secret|X-Session-Token)"
+    rb"[ \t]*:[ \t]*([^\r\n]{1,8192})\r?\n"
+)
 _FORM_FIELD_RE = re.compile(
     rb"(?i)(?:^|[?&;\s])([A-Za-z][A-Za-z0-9_.-]{0,63})=([^&;\s\r\n]{0,8192})(?=[&;\s\r\n])"
 )
@@ -216,7 +223,7 @@ _GENERIC_STRONG_PREFIXES = (
     b"sk_test_",
 )
 _GENERIC_NAMED_GATE_RE = re.compile(
-    rb"(?:password|passwd|pwd|passphrase|token|access_token|refresh_token|id_token|api[_-]?key|apikey|secret|client_secret|private_key|authorization|auth|session(?:id)?|sid|pin)\s*[\"']?\s*[:=]"
+    rb"(?:password|passwd|pwd|passphrase|token|access_token|refresh_token|id_token|api[_-]?key|apikey|secret|client_secret|private_key|authorization|auth|session(?:id|[_-]?token)?|sid|pin)\s*[\"']?\s*[:=]"
 )
 
 
@@ -471,6 +478,20 @@ def _asn1_string(data: bytes, node: _TLV) -> str | None:
     if target.tag not in (0x04, 0x0C, 0x16, 0x1B, 0x1E):
         return None
     return _safe_text(data[target.value], unicode_hint=target.tag == 0x1E)
+
+
+# Necessary literals for the exact regexes below, not protocol decisions.
+# Rejecting a window without any of these literals avoids guaranteed regex
+# misses on unrelated binary payloads. Possible matches still use the exact
+# original regex and all pending/JWT/custom-field paths remain unchanged.
+_LINE_GATE_REQUIRED_LITERALS = (
+    b"user", b"pass", b"auth", b"login", b"logon",
+    b"nick", b"privmsg", b"join", b"cap",
+)
+_GENERIC_NAMED_REQUIRED_LITERALS = (
+    b"pass", b"pwd", b"token", b"key", b"secret",
+    b"auth", b"session", b"sid", b"pin",
+)
 
 
 class SensitiveDetector:
@@ -1946,6 +1967,9 @@ class SensitiveDetector:
             ):
                 return True
             start, end = self._scanner_range(ctx, state, scanner_name, 128)
+            probe = bytes(ctx.data[start:end]).lower()
+            if not any(token in probe for token in _LINE_GATE_REQUIRED_LITERALS):
+                return False
             return _LINE_GATE_RE.search(ctx.data, start, end) is not None
         if scanner_name == "_scan_ldap":
             if ports & {389, 636, 3268, 3269}:
@@ -1971,7 +1995,10 @@ class SensitiveDetector:
             probe = bytes(ctx.data[start:end]).lower()
             if any(token in probe for token in _GENERIC_STRONG_PREFIXES):
                 return True
-            if _GENERIC_NAMED_GATE_RE.search(probe) is not None:
+            if (
+                any(token in probe for token in _GENERIC_NAMED_REQUIRED_LITERALS)
+                and _GENERIC_NAMED_GATE_RE.search(probe) is not None
+            ):
                 return True
             # A segmented compact JWT can have its first dot beyond the
             # ordinary gate lookback. Search the current bounded text line.
@@ -2623,6 +2650,22 @@ class SensitiveDetector:
             data=bytes(ctx.data[message.start:message.start + message.end]),
         )
         findings.extend(self._scan_http(replace(message_ctx, data=message_ctx.data[:message.header_end]), state))
+        for match in _HTTP_NAMED_SECRET_HEADER_RE.finditer(message_ctx.data[:message.header_end]):
+            value = match.group(2).rstrip(b" \t")
+            if not value:
+                continue
+            finding = self._emit(
+                message_ctx, state,
+                detector="http_named_secret_header",
+                start=match.start(2), end=match.start(2) + len(value),
+                category="secret", protocol="http",
+                material_type="http_named_secret_header",
+                material={"header": match.group(1).decode("ascii"), "value": value.decode("latin-1")},
+                confidence="high",
+                limitations=["Header name indicates sensitivity; token validity and application use were not tested."],
+            )
+            if finding:
+                findings.append(finding)
         collections = []
         if b"?" in message.target:
             query_start = message.target.index(b"?") + 1

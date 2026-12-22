@@ -1,4 +1,45 @@
-# Packet Inspector / Packet Audit 0.1.10 test prerelease
+# Packet Inspector / Packet Audit 0.1.11
+
+Package release date: 2026-12-22.
+
+- Prevents multiprocessing queue feeder joins from hanging shutdown after a
+  failed consumer. Healthy queues still flush normally; abandoned queues and
+  unacknowledged batches/bytes remain visible and force an incomplete verdict.
+- Arms live capture before recording the session's counter baseline, separating
+  startup traffic from session accounting. A bounded stop drain processes queued
+  frames before closing capture. Real drops, unavailable/regressing statistics
+  and unresolved count differences still produce an incomplete verdict.
+- Adds required-literal prechecks before existing line and named-secret regular
+  expressions. Scanner bounds, pending contexts and detector behavior are
+  preserved, with more than 42,000 deterministic equivalence comparisons.
+- Reports bounded `X-Api-Key`, `Api-Key`, `X-Auth-Token`, `X-Client-Secret`,
+  and `X-Session-Token` values only inside framed HTTP/1 header blocks. Generic
+  named-secret matching also includes `session_token`, `session-token` and
+  `sessionToken`. These are sensitivity candidates, not proof of token validity.
+- Pins `pcapy-ng` 2.1.0. Native offline/capture regression checks used a local
+  build against the tested Linux host's libpcap 1.11.1; the binding and system
+  libraries are not bundled in the Python wheel.
+
+This release contains package maintenance and regression tests. It does not
+install host-specific tuning, change existing configuration, enable capture at
+boot or configure an interception mechanism. Correctly encrypted traffic is not
+decrypted. Finite synthetic checks do not establish universal sustained capture
+capacity; continue monitoring raw-ring retention, queue pressure, drops and final
+completeness on the intended host. See [COVERAGE.md](COVERAGE.md) and
+[RELIABILITY.md](RELIABILITY.md) for coverage and deployment checks.
+
+The Linux libpcap 1.11.1 `inbound` BPF path exhibited missing deliveries in a
+separate synthetic live control despite accepted counters. Upgrading the Python
+binding did not resolve that external limitation. Direction-filter behavior must
+therefore be qualified on the intended capture stack; an accepted-packet count
+alone is not proof that those packets reached analysis.
+
+The source distribution, Python wheel and `SHA256SUMS.txt` are attached to the
+GitHub release. Existing deployments are not upgraded by publishing the release.
+
+---
+
+# Historical Packet Inspector / Packet Audit 0.1.10 test prerelease
 
 Package release date: 2026-09-26.
 

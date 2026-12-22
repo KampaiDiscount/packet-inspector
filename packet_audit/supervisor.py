@@ -32,6 +32,21 @@ class AuditRuntimeError(RuntimeError):
     pass
 
 
+def _finish_ipc_queue(target_queue, *, abandon: bool) -> None:
+    """Close an IPC queue after its consumers have stopped.
+
+    A failed consumer cannot drain the producer's buffered pipe writes.  Its
+    abandoned queue must not keep this process alive through Queue's implicit
+    feeder-thread join.  Healthy consumers still require a complete flush.
+    """
+
+    if abandon:
+        target_queue.cancel_join_thread()
+    target_queue.close()
+    if not abandon:
+        target_queue.join_thread()
+
+
 def _stable_shard(text: str, workers: int) -> int:
     digest = hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(digest, "big") % workers
@@ -132,6 +147,7 @@ class AuditSupervisor:
         self.capture_processing_ms_max = 0.0
         self.next_worker_epoch_namespace = 1
         self.incomplete_reasons: list[str] = []
+        self.ipc_queue_cleanup: dict | None = None
         self.service_watchdog = ServiceWatchdog()
 
     def _operation(self, event: str, **fields) -> None:
@@ -363,6 +379,54 @@ class AuditSupervisor:
                 if reason not in self.incomplete_reasons:
                     self.incomplete_reasons.append(reason)
 
+    def _close_ipc_queues(self, *, abandon_all: bool = False) -> None:
+        """Release feeder lifetimes without misreporting abandoned analysis."""
+
+        abandoned_workers: list[int] = []
+        unacknowledged_batches = 0
+        unacknowledged_bytes = 0
+        for worker_id, worker_queue in enumerate(self.worker_queues):
+            process = self.workers[worker_id] if worker_id < len(self.workers) else None
+            report = self.worker_reports.get((worker_id, process.pid or -1)) if process else None
+            clean = (
+                not abandon_all
+                and process is not None
+                and process.exitcode == 0
+                and report is not None
+                and report.get("state") == "stopped"
+            )
+            if not clean:
+                abandoned_workers.append(worker_id)
+                unacknowledged_batches += int(self.worker_queue_batch_counters[worker_id].value)
+                unacknowledged_bytes += int(self.worker_queue_byte_counters[worker_id].value)
+                self._mark_incomplete(
+                    f"worker {worker_id} IPC queue abandoned after unclean consumer shutdown"
+                )
+            _finish_ipc_queue(worker_queue, abandon=not clean)
+        writer_clean = (
+            not abandon_all
+            and self.writer is not None
+            and self.writer.exitcode == 0
+            and self.writer_report is not None
+            and self.writer_report.get("state") == "stopped"
+        )
+        if not writer_clean:
+            self._mark_incomplete("writer IPC queues abandoned after unclean consumer shutdown")
+        _finish_ipc_queue(self.finding_queue, abandon=not writer_clean)
+        _finish_ipc_queue(self.operational_queue, abandon=not writer_clean)
+        # The supervisor only consumes this lifecycle queue; it owns no writes
+        # to flush, and all current child consumers/producers have stopped.
+        _finish_ipc_queue(self.control_queue, abandon=False)
+        self.ipc_queue_cleanup = {
+            "abandoned_worker_queues": abandoned_workers,
+            "unacknowledged_worker_batches": unacknowledged_batches,
+            # Reservation counters include an active, partly processed batch.
+            # These bytes are unacknowledged payload, not an exact loss count.
+            "unacknowledged_worker_payload_bytes": unacknowledged_bytes,
+            "abandoned_writer_queues": not writer_clean,
+            "queues_closed": True,
+        }
+
     def _startup_failure_cleanup(self) -> None:
         """Stop already-created children when capture initialization fails."""
 
@@ -387,6 +451,7 @@ class AuditSupervisor:
             if self.writer.is_alive():
                 self.writer.terminate()
                 self.writer.join(timeout=2)
+        self._close_ipc_queues(abandon_all=True)
 
     def _route(self, packet: ParsedPacket) -> int:
         now = time.monotonic()
@@ -644,6 +709,9 @@ class AuditSupervisor:
                     status = self.raw_ring.start()
                     self._operation("raw_capture_started", **asdict(status))
             source = self._source()
+            arming = getattr(source, "arming_metadata", None)
+            if not self.offline_path and arming is not None and not arming.get("armed"):
+                self._mark_incomplete("live capture session counter origin was not armed")
             if self.stop_requested:
                 raise KeyboardInterrupt
             self.service_watchdog.ready()
@@ -665,6 +733,7 @@ class AuditSupervisor:
             mode="offline" if self.offline_path else "live",
             interface=self.config.interface,
             capture_path=str(self.offline_path) if self.offline_path else None,
+            capture_arming=getattr(source, "arming_metadata", None),
             workers=self.config.workers,
             bpf=self.config.bpf,
             unredacted_export=str(self.config.output_jsonl),
@@ -684,6 +753,9 @@ class AuditSupervisor:
             "interface_dropped": None,
             "libpcap_received_minus_captured": None,
         }
+        stopped_capture_stats = None
+        stop_drain: dict[str, object] | None = None
+        stop_drain_deadline: float | None = None
         worker_packets_processed = 0
         worker_findings_emitted = 0
         worker_parser_errors = 0
@@ -692,7 +764,16 @@ class AuditSupervisor:
         worker_health_totals: dict[str, int] = {}
         worker_queue_byte_health: dict[str, object] = self._worker_queue_byte_health()
         try:
-            while not self.stop_requested and not eof:
+            while not eof:
+                if self.stop_requested:
+                    if self.offline_path:
+                        break
+                    if stop_drain is None:
+                        seconds = max(1.0, self.config.read_timeout_ms / 1000.0 * 2 + 0.25)
+                        stop_drain_deadline = time.monotonic() + seconds
+                        stop_drain = {"started_ns": time.time_ns(), "deadline_seconds": seconds,
+                                      "outcome": "pending"}
+                        self._operation("capture_stop_drain_started", **stop_drain)
                 batch = source.read_batch()
                 processing_started = time.perf_counter()
                 if not batch:
@@ -797,6 +878,24 @@ class AuditSupervisor:
                 # read, dispatcher, parser or child-health check cannot be
                 # concealed by a background heartbeat thread.
                 self.service_watchdog.progress()
+                if stop_drain is not None:
+                    stats = source.stats()
+                    known = stats.received is not None and stats.dropped is not None
+                    accounted = known and stats.received - stats.dropped == self.captured_packets
+                    expired = time.monotonic() >= stop_drain_deadline
+                    if accounted or expired:
+                        stop_drain["outcome"] = "accounted" if accounted else "deadline_unresolved"
+                        stop_drain["snapshot_ns"] = time.time_ns()
+                        stop_drain["received"] = stats.received
+                        stop_drain["dropped"] = stats.dropped
+                        stop_drain["captured_packets"] = self.captured_packets
+                        if not accounted:
+                            self._mark_incomplete("capture stop-tail drain deadline left delivery unresolved")
+                        # This snapshot defines the capture boundary. Close
+                        # immediately; child draining must not extend it.
+                        stopped_capture_stats = stats
+                        source.close()
+                        break
         except Exception as exc:
             fatal_error = f"{type(exc).__name__}: {exc}"
             self._operation("session_error", error=fatal_error)
@@ -809,8 +908,11 @@ class AuditSupervisor:
                 self._operation("service_watchdog_error", error=str(exc))
             if source is not None:
                 try:
-                    stats = source.stats()
+                    stats = stopped_capture_stats if stopped_capture_stats is not None else source.stats()
+                    context = getattr(source, "statistics_context", None)
                     final_capture_stats = {
+                        "capture_counter_accounting": context() if callable(context) else None,
+                        "capture_stop_drain": stop_drain,
                         "libpcap_received": stats.received,
                         "libpcap_dropped": stats.dropped,
                         "interface_dropped": stats.interface_dropped,
@@ -1291,6 +1393,7 @@ class AuditSupervisor:
                     "finding acknowledgement mismatch: "
                     f"written={writer_findings_written}, emitted={worker_findings_emitted}"
                 )
+            self._close_ipc_queues()
             for sig, old_handler in old_handlers.items():
                 try:
                     signal.signal(sig, old_handler)
@@ -1329,6 +1432,7 @@ class AuditSupervisor:
             "writer_findings_written": writer_findings_written,
             "session_findings_sha256": session_findings_sha256,
             **final_capture_stats,
+            "ipc_queue_cleanup": self.ipc_queue_cleanup,
             "verdict": "complete" if not self.incomplete_reasons else "incomplete",
             "incomplete_reasons": list(self.incomplete_reasons),
             "output": str(self.config.output_jsonl),

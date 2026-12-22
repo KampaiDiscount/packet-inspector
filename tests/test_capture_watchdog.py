@@ -294,13 +294,15 @@ class _NativeStopHandle:
         self.nonblock = 0
 
     def datalink(self): return 1
-    def setfilter(self, _value): pass
+    def setfilter(self, value): self.arming = value == "len = 0"
     def setnonblock(self, value): self.nonblock = value
     def getnonblock(self): return self.nonblock
     def close(self): self.closed = True
-    def stats(self): return self.native_stats
+    def stats(self): return (0, 0, 0) if self.arming else self.native_stats
 
     def next(self):
+        if self.arming:
+            return None, b""
         if self.records:
             return self.records.popleft()
         self.stop()

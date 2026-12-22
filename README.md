@@ -12,13 +12,13 @@ project and its Windows-specific package.
 
 Download the source package and `SHA256SUMS.txt` from
 [GitHub Releases](https://github.com/KampaiDiscount/packet-inspector/releases).
-The current package is **0.1.10**, published as a **test prerelease** while
-deployment-specific live-capture qualification remains required.
+The current package is **0.1.11**. Deployment-specific live-capture
+qualification remains required.
 
 | Asset | Purpose |
 | --- | --- |
-| `packet_audit-0.1.10.tar.gz` | Source distribution with the Kali installer, systemd units, configuration, documentation and tests; recommended for host installation. |
-| `packet_audit-0.1.10-py3-none-any.whl` | Python engine for an existing prepared environment. It does not install system packages, services or capture permissions. |
+| `packet_audit-0.1.11.tar.gz` | Source distribution with the Kali installer, systemd units, configuration, documentation and tests; recommended for host installation. |
+| `packet_audit-0.1.11-py3-none-any.whl` | Python engine for an existing prepared environment. It does not install system packages, services or capture permissions. |
 | `SHA256SUMS.txt` | SHA-256 hashes of the two attached package files. |
 
 Download both package files to check the complete manifest, then extract the
@@ -26,8 +26,8 @@ source distribution:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-tar -xzf packet_audit-0.1.10.tar.gz
-cd packet_audit-0.1.10
+tar -xzf packet_audit-0.1.11.tar.gz
+cd packet_audit-0.1.11
 sudo bash ./scripts/install-kali.sh
 ```
 
@@ -252,7 +252,7 @@ configures the packaged `dumpcap` capability boundary. It preserves an existing
 `/etc/packet-audit/packet-audit.toml`. It calls `systemctl daemon-reload` but
 does not enable or start a capture service and does not configure interception.
 
-The Python package pins `pcapy-ng` 1.1.0 for reproducible libpcap binding
+The Python package pins `pcapy-ng` 2.1.0 for reproducible libpcap binding
 behavior. The Kali host still builds that native extension locally against its
 installed compiler and `libpcap-dev`, so the host-specific install smoke test is
 a release gate.
