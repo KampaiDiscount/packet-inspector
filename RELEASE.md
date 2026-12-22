@@ -1,4 +1,29 @@
-# Packet Inspector / Packet Audit 0.1.12
+# Packet Inspector / Packet Audit 0.1.13
+
+Package release date: 2026-12-22.
+
+- Replaces repeated bounded-line regex searches with a linear delimiter iterator.
+  Binary datagrams containing bare CR bytes no longer cause repeated candidate
+  suffix attempts before the following complete line.
+- Preserves the exact existing match spans: LF/CRLF termination, bare-CR resets,
+  empty-line exclusion and the last 8,192-byte suffix of an overlong line.
+  Byte values, offsets, provenance and pending SMTP/IMAP continuations are kept.
+- Adds exhaustive short-input, deterministic random-input, high-byte binary,
+  length-boundary and datagram continuation regressions against the old regex.
+
+Validation: all 748 native Linux tests passed, including 26 new regressions.
+Independent review matched 180,196 span cases against the previous expression.
+Local diagnostic profiling of the same generated binary datagrams measured
+median processing of 1.187 ms before and 0.423 ms after; this is a sample-specific
+diagnostic rather than a universal throughput claim.
+
+Protocol scans, configured detector features, queues, limits, capture filters,
+raw retention and ambiguity/completeness reporting are preserved. Live capture
+continues to require explicit startup and deployment-specific qualification.
+
+---
+
+# Historical Packet Inspector / Packet Audit 0.1.12
 
 Package release date: 2026-12-22.
 

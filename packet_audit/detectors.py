@@ -111,7 +111,7 @@ _FORM_FIELD_RE = re.compile(
     rb"(?i)(?:^|[?&;\s])([A-Za-z][A-Za-z0-9_.-]{0,63})=([^&;\s\r\n]{0,8192})(?=[&;\s\r\n])"
 )
 _NTLM_SIGNATURE_RE = re.compile(rb"NTLMSSP\x00([\x02\x03])\x00\x00\x00")
-_COMPLETE_LINE_RE = re.compile(rb"(?m)([^\r\n]{1,8192})\r?\n")
+_LINE_DELIMITER_RE = re.compile(rb"\r\n|[\r\n]")
 _JWT_CANDIDATE_RE = re.compile(
     rb"(?<![A-Za-z0-9_.-])([A-Za-z0-9_-]{3,2048})\.([A-Za-z0-9_-]{3,4096})\.([A-Za-z0-9_-]{0,2048})(?![A-Za-z0-9_.-])"
 )
@@ -334,6 +334,25 @@ class _TLV:
     @property
     def value(self) -> slice:
         return slice(self.value_start, self.end)
+
+
+def _complete_line_spans(data: bytes | bytearray) -> Iterable[tuple[int, int]]:
+    """Yield the byte spans of the legacy bounded complete-line matches.
+
+    A bare CR invalidates the preceding run; CRLF and LF terminate it.  The
+    unanchored legacy regex selected the last 8192 bytes of an overlong run.
+    Scanning only delimiters preserves those spans without retrying every
+    candidate suffix before a bare CR or a missing line terminator.
+    """
+
+    run_start = 0
+    for delimiter in _LINE_DELIMITER_RE.finditer(data):
+        if data[delimiter.end() - 1] == 0x0A:
+            end = delimiter.start()
+            start = max(run_start, end - _MAX_LINE)
+            if start < end:
+                yield start, end
+        run_start = delimiter.end()
 
 
 def _ports(flow: FlowKey) -> set[int]:
@@ -2985,14 +3004,13 @@ class SensitiveDetector:
         is_irc = bool(ports & set(range(6660, 7001))) or bool(
             re.search(rb"(?im)^(?:NICK|PRIVMSG|JOIN|CAP)\s+", data)
         )
-        for match in _COMPLETE_LINE_RE.finditer(data):
-            raw = match.group(1)
+        for start, end in _complete_line_spans(data):
+            raw = bytes(data[start:end])
             stripped = raw.strip()
             if not stripped:
                 continue
             line = stripped.decode("latin-1")
             upper = stripped.upper()
-            start, end = match.start(1), match.end(1)
 
             # FTP/POP3 share USER/PASS.  Port context determines the label;
             # unknown ports retain a truthful combined protocol label.

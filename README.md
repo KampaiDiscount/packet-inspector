@@ -12,13 +12,13 @@ project and its Windows-specific package.
 
 Download the source package and `SHA256SUMS.txt` from
 [GitHub Releases](https://github.com/KampaiDiscount/packet-inspector/releases).
-The current package is **0.1.12**. Deployment-specific live-capture
+The current package is **0.1.13**. Deployment-specific live-capture
 qualification remains required.
 
 | Asset | Purpose |
 | --- | --- |
-| `packet_audit-0.1.12.tar.gz` | Source distribution with the Kali installer, systemd units, configuration, documentation and tests; recommended for host installation. |
-| `packet_audit-0.1.12-py3-none-any.whl` | Python engine for an existing prepared environment. It does not install system packages, services or capture permissions. |
+| `packet_audit-0.1.13.tar.gz` | Source distribution with the Kali installer, systemd units, configuration, documentation and tests; recommended for host installation. |
+| `packet_audit-0.1.13-py3-none-any.whl` | Python engine for an existing prepared environment. It does not install system packages, services or capture permissions. |
 | `SHA256SUMS.txt` | SHA-256 hashes of the two attached package files. |
 
 Download both package files to check the complete manifest, then extract the
@@ -26,8 +26,8 @@ source distribution:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
-tar -xzf packet_audit-0.1.12.tar.gz
-cd packet_audit-0.1.12
+tar -xzf packet_audit-0.1.13.tar.gz
+cd packet_audit-0.1.13
 sudo bash ./scripts/install-kali.sh
 ```
 
