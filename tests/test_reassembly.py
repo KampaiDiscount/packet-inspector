@@ -389,7 +389,8 @@ def test_tcp_gap_is_preserved_in_absolute_stream_offset() -> None:
     reassembler = TCPReassembler()
     reassembler.process(tcp_packet(1, b"", 100, flags=0x02))
     reassembler.process(tcp_packet(2, b"tail", 111))
-    chunks = reassembler.process(tcp_packet(3, b"", 115, flags=0x11))
+    assert reassembler.process(tcp_packet(3, b"", 115, flags=0x11)) == []
+    chunks = reassembler.flush_all()
 
     assert len(chunks) == 1
     assert chunks[0].data == b"tail"

@@ -406,6 +406,7 @@ class _DirectionState:
     peer_acked_seq: int | None = None
     last_seen_ns: int = 0
     closed: bool = False
+    fin_payload_end: int | None = None
 
 
 @dataclass(slots=True)
@@ -767,6 +768,16 @@ class TCPReassembler:
             chunks.extend(self._drain(state, flow, direction))
             if state.pending and len(state.pending) == before:
                 chunks.extend(self._skip_to_next_segment(state, flow, direction))
+        # A terminal FIN can reveal a missing tail even when no later payload
+        # segment was captured. Forced cleanup must not silently lose that gap.
+        if state.fin_payload_end is not None:
+            if state.next_seq is not None and state.next_seq < state.fin_payload_end:
+                gap = state.fin_payload_end - state.next_seq
+                state.next_seq = state.fin_payload_end
+                state.stream_offset += gap
+                state.had_gap = True
+                self.gap_bytes += gap
+            state.closed = True
         return chunks
 
     def _evict_oldest(self, *, budget: bool = False) -> list[StreamChunk]:
@@ -797,7 +808,11 @@ class TCPReassembler:
         ack = bool(packet.tcp_flags & _TCP_ACK)
         if syn and not ack and state is not None:
             prior = state.directions[direction]
-            if prior.syn_seq != packet.tcp_seq or prior.closed:
+            if (
+                prior.syn_seq != packet.tcp_seq
+                or prior.closed
+                or prior.fin_payload_end is not None
+            ):
                 for index, directional in enumerate(state.directions):
                     chunks.extend(self._flush_direction(directional, flow, index))
                 self._remove_flow(key)
@@ -834,6 +849,7 @@ class TCPReassembler:
                     opposite.peer_acked_seq = peer_ack
 
         raw_payload_sequence = (packet.tcp_seq + (1 if syn else 0)) & 0xFFFFFFFF
+        sequence_uninitialized = directional.next_seq is None
         if directional.next_seq is None:
             if syn:
                 directional.syn_seq = packet.tcp_seq
@@ -843,8 +859,40 @@ class TCPReassembler:
                 directional.next_seq = raw_payload_sequence
                 directional.midstream = True
 
+        if (
+            sequence_uninitialized
+            and directional.next_seq is not None
+            and directional.fin_payload_end is not None
+        ):
+            # A FIN-only first observation has no stream origin yet. If payload
+            # arrives later, place its remembered marker in the same wrap epoch.
+            directional.fin_payload_end = _unwrap_sequence(
+                directional.fin_payload_end, directional.next_seq
+            )
+
         if syn and directional.syn_seq is None:
             directional.syn_seq = packet.tcp_seq
+
+        if (
+            packet.tcp_flags & _TCP_FIN
+            and not packet.tcp_flags & _TCP_RST
+        ):
+            reference = (
+                directional.next_seq
+                if directional.next_seq is not None
+                else raw_payload_sequence
+            )
+            # Use the original payload extent before retransmission trimming.
+            # A duplicate FIN must not move the first observed terminal marker.
+            fin_payload_end = _unwrap_sequence(
+                raw_payload_sequence, reference
+            ) + len(packet.transport_payload)
+            if directional.fin_payload_end is None:
+                directional.fin_payload_end = fin_payload_end
+            elif directional.fin_payload_end != fin_payload_end:
+                # Contradictory terminal positions are ambiguous too. Keep the
+                # first marker and make the disagreement visible to health checks.
+                self.overlap_conflicts += 1
 
         payload = packet.transport_payload
         if payload and directional.next_seq is not None:
@@ -937,9 +985,17 @@ class TCPReassembler:
                 if key not in self._flows:
                     return chunks
 
-        if packet.tcp_flags & (_TCP_FIN | _TCP_RST):
+        if packet.tcp_flags & _TCP_RST:
             chunks.extend(self._flush_direction(directional, flow, direction))
             directional.closed = True
+        elif directional.fin_payload_end is not None:
+            # FIN can precede the final missing segment in capture order. Keep
+            # bounded pending state until the bytes before FIN are contiguous;
+            # expiry, eviction and final shutdown still force visible gap flushes.
+            directional.closed = (
+                directional.next_seq is not None
+                and directional.next_seq >= directional.fin_payload_end
+            )
 
         if packet.tcp_flags & _TCP_RST or all(
             item.closed for item in state.directions

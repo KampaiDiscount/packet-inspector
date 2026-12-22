@@ -1,4 +1,33 @@
-# Packet Inspector / Packet Audit 0.1.11
+# Packet Inspector / Packet Audit 0.1.12
+
+Package release date: 2026-12-22.
+
+- Corrects TCP stream closure when a FIN is observed before an earlier data
+  segment. The reassembler now remembers the terminal sequence and permits the
+  missing bytes to arrive within its existing resource and lifetime bounds.
+- Preserves immediate RST cleanup, connection-epoch resets and forced expiry,
+  eviction and final-shutdown behavior. A genuinely missing tail up to a known
+  FIN remains a visible gap, even without a later buffered segment.
+- Keeps conflicting retransmission bytes visible. Contradictory FIN positions
+  also remain ambiguous; the first observed terminal position is preserved.
+- Adds 18 plain synthetic regressions covering late data, sequence wrap,
+  repeated and contradictory FINs, half-close/two-way close, resets, unfinished
+  tails and resource cleanup.
+
+Controlled direct endpoint transfers exposed premature FIN flushing. Independent
+raw-byte review showed complete eventual stream coverage in the affected test,
+with three late segments arriving after their FINs. A separate set of genuinely
+conflicting captured byte pairs remains incomplete; this fix does not suppress
+those warnings or establish the hardware/offload origin of checksum differences.
+
+This is a protocol-reconstruction correctness update. Existing capture settings,
+detectors, queue limits and deployment configuration are preserved. Host-specific
+throughput qualification remains required; a finite successful transfer is not a
+universal sustained-rate or complete-protocol guarantee.
+
+---
+
+# Historical Packet Inspector / Packet Audit 0.1.11
 
 Package release date: 2026-12-22.
 
